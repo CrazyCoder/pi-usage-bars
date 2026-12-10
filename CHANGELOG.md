@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## [0.7.6] - 2026-12-10
+
+### Fixed
+
+- Read the JetBrains Central usage from Air CLI 3.0, which renamed the
+  JetBrains Central CLI: `air limit --json` runs when `air --version` shows Air
+  CLI, first from `~/.local/bin` and then from `PATH`, and `central limit
+  --json` otherwise. The `central` wrapper that an upgrade to Air CLI leaves
+  fails `limit`, so the JetBrains Central bars showed an error. Another tool
+  named `air` never gets `limit`.
 
 ### Changed
 
