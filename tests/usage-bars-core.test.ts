@@ -49,9 +49,11 @@ import {
 } from "../extensions/usage-bars/core";
 import {
   buildCentralUsage,
+  defaultAirCandidates,
   fetchCentralUsage,
   getCentralDailyLimit,
   parseCentralLimit,
+  runCentralLimit,
   setCentralDailyLimit,
   updateCentralDailyState,
 } from "../extensions/usage-bars/central";
@@ -286,6 +288,57 @@ describe("JetBrains Central usage", () => {
       .toMatchObject({ error: "central unavailable" });
     expect(await fetchCentralUsage({ runLimit: async () => ({ managed: true }) }))
       .toMatchObject({ error: "Central Server manages limits and exposes no usage totals" });
+  });
+
+  it("runs limit on air only when its --version shows Air CLI, else on central", async () => {
+    const AIR = "air 3.0.1-alpha.877 (commit: d0645fc, built: 2026-12-09T16:45:22Z)\n";
+    const fake = (answers: Record<string, (args: string[]) => string>) => {
+      const calls: string[] = [];
+      const run = async (bin: string, args: string[]) => {
+        calls.push(`${bin} ${args.join(" ")}`);
+        const answer = answers[bin];
+        if (!answer) throw Object.assign(new Error(`spawn ${bin} ENOENT`), { code: "ENOENT" });
+        return answer(args);
+      };
+      return { calls, run };
+    };
+    // Air CLI 3.0.
+    let f = fake({ air: args => (args[0] === "--version" ? AIR : '{"usedDollars":"1"}') });
+    expect(await runCentralLimit(undefined, 5_000, f.run, ["air"])).toEqual({ usedDollars: "1" });
+    expect(f.calls).toEqual(["air --version", "air limit --json"]);
+    // Another air (air-verse/air, Posit's formatter) never gets limit; Central 2.x answers.
+    f = fake({
+      air: args => (args[0] === "--version" ? "air 0.7.1\n" : "BUILD STARTED"),
+      central: () => '{"usedDollars":"2"}',
+    });
+    expect(await runCentralLimit(undefined, 5_000, f.run, ["air"])).toEqual({ usedDollars: "2" });
+    expect(f.calls).toEqual(["air --version", "central limit --json"]);
+    // No air at all.
+    f = fake({ central: () => '{"usedDollars":"3"}' });
+    expect(await runCentralLimit(undefined, 5_000, f.run, ["air"])).toEqual({ usedDollars: "3" });
+    // An Air CLI failure is the answer: the central wrapper is not asked.
+    f = fake({ air: args => { if (args[0] === "--version") return AIR; throw new Error("not logged in"); } });
+    await expect(runCentralLimit(undefined, 5_000, f.run, ["air"])).rejects.toThrow("not logged in");
+    expect(f.calls).toEqual(["air --version", "air limit --json"]);
+    // The installer's air is found though another air comes first on PATH.
+    f = fake({
+      "/home/u/.local/bin/air": args => (args[0] === "--version" ? AIR : '{"usedDollars":"4"}'),
+      air: args => (args[0] === "--version" ? "air 0.7.1\n" : "BUILD STARTED"),
+    });
+    expect(await runCentralLimit(undefined, 5_000, f.run, ["/home/u/.local/bin/air", "air"])).toEqual({ usedDollars: "4" });
+    expect(f.calls).toEqual(["/home/u/.local/bin/air --version", "/home/u/.local/bin/air limit --json"]);
+    // The production list puts the installer's air first.
+    const local = path.join("H", ".local", "bin", "air.exe");
+    expect(defaultAirCandidates("H", "win32", file => file === local)).toEqual([local, "air"]);
+    expect(defaultAirCandidates("H", "linux", () => false)).toEqual(["air"]);
+    // A cancel ends it.
+    const controller = new AbortController();
+    controller.abort();
+    f = fake({ air: () => "{}", central: () => "{}" });
+    await expect(runCentralLimit(controller.signal, 5_000, f.run, ["air"])).rejects.toThrow("request cancelled");
+    expect(f.calls).toEqual([]);
+    // The production runner spawns nothing for a cancelled request, so a missing binary raises no stray error.
+    await expect(runCentralLimit(controller.signal)).rejects.toThrow("request cancelled");
   });
 });
 

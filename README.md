@@ -105,8 +105,9 @@ key-authenticated account-usage endpoint, so neither is currently supported; see
 
 Authenticate direct providers through Pi's `/login` command. The extension
 resolves those credentials through Pi's provider API and does not read or write
-`auth.json`. For a Central-routed model, it runs `central limit --json` and does
-not use the direct provider credential.
+`auth.json`. For a Central-routed model, it runs `air limit --json` (Air CLI
+3.0), or `central limit --json` when `air` is missing or is another tool, and
+does not use the direct provider credential.
 
 xAI keeps inference and billing credentials separate. After authenticating Pi's
 normal `xai` provider, configure usage reporting with a read-only, team-scoped

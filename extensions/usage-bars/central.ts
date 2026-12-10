@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -10,7 +11,8 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { formatDuration, type UsageData } from "./core";
 
@@ -236,38 +238,44 @@ export function buildCentralUsage(
   };
 }
 
-function runCentralLimit(signal?: AbortSignal, timeoutMs = 5_000): Promise<unknown> {
+/** A CLI run that was cancelled or timed out. */
+class FinalError extends Error {}
+
+/** The stdout of `bin args`; rejects on a spawn error, a non-zero exit, a timeout or a cancel. */
+function runCli(bin: string, args: string[], signal?: AbortSignal, timeoutMs = 5_000): Promise<string> {
+  if (signal?.aborted) return Promise.reject(new FinalError("request cancelled"));
   return new Promise((resolve, reject) => {
-    const child = spawn("central", ["limit", "--json"], {
-      shell: process.platform === "win32",
+    const child = spawn(bin, args, {
+      // A bare name goes through the Windows shell, which finds .cmd shims; an
+      // absolute path runs as it is, a space in it included.
+      shell: process.platform === "win32" && !isAbsolute(bin),
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    // Before anything can return: a missing binary emits its error later.
+    child.on("error", error => finish(error));
     let stdout = "";
     let stderr = "";
     let settled = false;
+    const what = `${bin} ${args[0]}`;
 
-    const finish = (error?: Error, value?: unknown) => {
+    const finish = (error?: Error, value?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", abort);
-      error ? reject(error) : resolve(value);
+      error ? reject(error) : resolve(value ?? "");
     };
     const abort = () => {
       child.kill();
-      finish(new DOMException("Aborted", "AbortError"));
+      finish(new FinalError("request cancelled"));
     };
     const timer = setTimeout(() => {
       child.kill();
-      finish(new Error("central limit timed out"));
+      finish(new FinalError(`${what} timed out`));
     }, timeoutMs);
 
     signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) {
-      abort();
-      return;
-    }
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", chunk => {
@@ -276,20 +284,58 @@ function runCentralLimit(signal?: AbortSignal, timeoutMs = 5_000): Promise<unkno
     child.stderr.on("data", chunk => {
       if (stderr.length < 16 * 1024) stderr += chunk;
     });
-    child.on("error", error => finish(error));
     child.on("close", code => {
       if (settled) return;
       if (code !== 0) {
-        finish(new Error(stderr.trim() || `central limit exited with code ${code}`));
+        finish(new Error(stderr.trim() || `${what} exited with code ${code}`));
         return;
       }
-      try {
-        finish(undefined, JSON.parse(stdout));
-      } catch (error) {
-        finish(error instanceof Error ? error : new Error(String(error)));
-      }
+      finish(undefined, stdout);
     });
   });
+}
+
+export type CliRunner = (bin: string, args: string[], signal?: AbortSignal, timeoutMs?: number) => Promise<string>;
+
+/**
+ * `limit --json` of the JetBrains Central CLI, parsed. Air CLI 3.0 is `air`,
+ * with the same `limit --json` as Central 2.x's `central`; an upgrade to Air
+ * leaves a `central` wrapper that fails `limit`. Another tool is named `air`
+ * too (air-verse/air starts a Go build on unknown arguments, Posit's R
+ * formatter), so `air` gets `limit` only after its `--version` shows the
+ * `(commit: …)` every JetBrains release prints. The installer's
+ * `~/.local/bin/air` goes before the one on PATH, which another `air` can
+ * shadow. Otherwise `central` runs.
+ */
+export async function runCentralLimit(
+  signal?: AbortSignal,
+  timeoutMs = 5_000,
+  run: CliRunner = runCli,
+  airCandidates: readonly string[] = defaultAirCandidates(),
+): Promise<unknown> {
+  if (signal?.aborted) throw new FinalError("request cancelled");
+  for (const air of airCandidates) {
+    let version = "";
+    try {
+      version = await run(air, ["--version"], signal, timeoutMs);
+    } catch (error) {
+      if (error instanceof FinalError || signal?.aborted) throw error;
+      continue;
+    }
+    if (version.split(/\r?\n/)[0]?.includes(" (commit: ")) {
+      return JSON.parse(await run(air, ["limit", "--json"], signal, timeoutMs));
+    }
+  }
+  return JSON.parse(await run("central", ["limit", "--json"], signal, timeoutMs));
+}
+
+export function defaultAirCandidates(
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+  exists: (file: string) => boolean = existsSync,
+): string[] {
+  const local = join(home, ".local", "bin", platform === "win32" ? "air.exe" : "air");
+  return exists(local) ? [local, "air"] : ["air"];
 }
 
 export async function fetchCentralUsage(options: CentralUsageOptions = {}): Promise<UsageData> {
